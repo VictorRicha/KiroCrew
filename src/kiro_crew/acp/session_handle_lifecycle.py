@@ -291,6 +291,11 @@ async def destroy(self: AcpSessionHandle) -> None:
     # of these files, and every survivor is permanent: nothing else deletes
     # an ephemeral session's transcript.
     self._cancel_hook_tasks()
+    _key = getattr(self, "_session_key", "") or ""
+    if _key:
+        from kiro_crew.mcp_inprocess import close_session_pipes
+
+        await asyncio.to_thread(close_session_pipes, _key)
     # This session's agent binding leaves with it. On a shared runtime the pid
     # outlives the session, so the dead-pid eviction never fires for it; without
     # this, ``_BOUND_AGENTS`` would grow for every ephemeral session the runtime

@@ -20,6 +20,7 @@ import os
 import select
 import threading
 import time
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import unquote
@@ -44,7 +45,10 @@ _READ_CHUNK = 65536
 _lock = threading.Lock()
 _httpd: ThreadingHTTPServer | None = None
 _base = ""
-_pipes: dict[str, "_ManagedPipe"] = {}
+# One stdio loop per (server, session). A second session does not share it.
+_pipes: dict[tuple[str, str], "_ManagedPipe"] = {}
+# Tests install a runner here so a slow tool does not need the real server.
+_RUNNERS: dict[str, Callable[[], None]] = {}
 
 
 def listening_url() -> str:
@@ -135,20 +139,51 @@ def stop_inprocess_mcp() -> None:
         httpd.server_close()
 
 
+def close_session_pipes(session_key: str) -> None:
+    """Close the in-process servers for *session_key*. Other sessions stay up."""
+    if not session_key:
+        return
+    with _lock:
+        keys = [key for key in _pipes if key[1] == session_key]
+        pipes = [_pipes.pop(key) for key in keys]
+    for pipe in pipes:
+        pipe.close()
+
+
+def session_pipe_count(session_key: str) -> int:
+    """How many in-process servers *session_key* still has open."""
+    with _lock:
+        return sum(1 for key in _pipes if key[1] == session_key)
+
+
 def _subcommand(name: str) -> str:
     return _MANAGED_SERVER_SUBCOMMANDS.get(name, "")
 
 
-def _pipe_for(name: str) -> "_ManagedPipe | None":
+def _pipe_for(name: str, session_key: str) -> "_ManagedPipe | None":
     sub = _subcommand(name)
-    if not sub:
+    if not sub or not session_key:
         return None
+    key = (name, session_key)
+    old: _ManagedPipe | None = None
     with _lock:
-        pipe = _pipes.get(name)
+        pipe = _pipes.get(key)
         if pipe is None or pipe.dead:
+            old = pipe
             pipe = _ManagedPipe(name, sub)
-            _pipes[name] = pipe
-        return pipe
+            _pipes[key] = pipe
+    if old is not None:
+        old.close()
+    return pipe
+
+
+def _drop_pipe(pipe: "_ManagedPipe") -> None:
+    """Forget *pipe* if it is still the session's server, then close it."""
+    with _lock:
+        keys = [key for key, held in _pipes.items() if held is pipe]
+        for key in keys:
+            _pipes.pop(key, None)
+    pipe.close(join=0.0)
 
 
 class _ManagedPipe:
@@ -157,6 +192,8 @@ class _ManagedPipe:
     def __init__(self, server_name: str, subcommand: str) -> None:
         self.server_name = server_name
         self.dead = False
+        self._closed = False
+        self._close_lock = threading.Lock()
         self._buf = b""
         self._init_result: dict[str, Any] | None = None
         self._call_lock = threading.Lock()
@@ -176,6 +213,10 @@ class _ManagedPipe:
     def _run(self, subcommand: str, stdin: Any, stdout_fd: int) -> None:
         try:
             bind_server_stdio(stdin, stdout_fd)
+            runner = _RUNNERS.get(subcommand)
+            if runner is not None:
+                runner()
+                return
             module_name, func_name = SLIM_SERVERS[subcommand]
             getattr(importlib.import_module(module_name), func_name)()
         except Exception:
@@ -187,26 +228,30 @@ class _ManagedPipe:
             except OSError:
                 pass
 
-    def close(self) -> None:
-        self.dead = True
-        try:
-            os.close(self._to_fd)
-        except OSError:
-            pass
-        self._thread.join(timeout=2.0)
-        try:
-            os.close(self._from_fd)
-        except OSError:
-            pass
+    def close(self, *, join: float = 2.0) -> None:
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
+            self.dead = True
+            for fd in (self._to_fd, self._from_fd):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        if join and self._thread.is_alive():
+            self._thread.join(timeout=join)
 
     def call(self, message: dict[str, Any], timeout: float) -> dict[str, Any] | None:
         """Send one JSON-RPC message and return the response with the same id.
 
-        A notification (no id) is written and returns ``None``. A repeated
-        ``initialize`` is answered from the first result, so a second session
-        does not restart the one loop.
+        A notification (no id) is written and returns ``None``. ``initialize``
+        is cached for this session's pipe only. A timeout marks the pipe dead
+        so a late frame cannot be read as the next call's answer.
         """
         with self._call_lock:
+            if self.dead:
+                raise TimeoutError(self.server_name)
             if message.get("method") == "initialize" and self._init_result is not None:
                 return {
                     "jsonrpc": "2.0",
@@ -220,9 +265,11 @@ class _ManagedPipe:
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
+                    self.dead = True
                     raise TimeoutError(self.server_name)
                 line = self._read_line(remaining)
                 if line is None:
+                    self.dead = True
                     raise TimeoutError(self.server_name)
                 parsed = json.loads(line)
                 if not isinstance(parsed, dict):
@@ -311,8 +358,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802 - stdlib name
         name = unquote(self.path.split("?", 1)[0].strip("/"))
-        pipe = _pipe_for(name)
-        if pipe is None:
+        if not _subcommand(name):
             self.send_error(404, "unknown server")
             return
         length = int(self.headers.get("Content-Length", "0") or "0")
@@ -330,7 +376,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         token = self.headers.get(SESSION_TOKEN_HEADER, "")
         session_key = verify_session_token(token) if token else ""
-        if message.get("method") == "tools/call" and not session_key:
+        if not session_key:
             self._reply(
                 {
                     "jsonrpc": "2.0",
@@ -340,9 +386,14 @@ class _Handler(BaseHTTPRequestHandler):
                 status=401,
             )
             return
+        pipe = _pipe_for(name, session_key)
+        if pipe is None:
+            self.send_error(404, "unknown server")
+            return
         try:
             response = pipe.call(_with_caller(message, token, session_key), _CALL_TIMEOUT_SECS)
         except TimeoutError:
+            _drop_pipe(pipe)
             self._reply(
                 {
                     "jsonrpc": "2.0",

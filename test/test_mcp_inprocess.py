@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import json
 import subprocess
+import threading
 import urllib.error
 import urllib.request
 
 import pytest
 
 from kiro_crew.mcp_inprocess import (
+    close_session_pipes,
     http_element,
     listening_url,
+    session_pipe_count,
     start_inprocess_mcp,
     stop_inprocess_mcp,
     use_inprocess_elements,
@@ -45,11 +48,19 @@ def inprocess_mcp(tmp_path, monkeypatch):
         stop_inprocess_mcp()
 
 
+def _token_for(monkeypatch, mapping: dict[str, str]) -> None:
+    monkeypatch.setattr(
+        "kiro_crew.mcp_inprocess.verify_session_token",
+        lambda presented: mapping.get(presented, ""),
+    )
+
+
 def test_core_tools_list_runs_without_spawning_mcp_core(inprocess_mcp, monkeypatch):
     def _refuse_child(*_args, **_kwargs):
         raise AssertionError("managed MCP spawned a child")
 
     monkeypatch.setattr(subprocess, "Popen", _refuse_child)
+    _token_for(monkeypatch, {"list-token": "dashboard:list"})
     status, init = _post(
         inprocess_mcp,
         "kirocrew-core",
@@ -63,6 +74,7 @@ def test_core_tools_list_runs_without_spawning_mcp_core(inprocess_mcp, monkeypat
                 "clientInfo": {"name": "test", "version": "0"},
             },
         },
+        "list-token",
     )
     assert status == 200
     assert init["result"]["serverInfo"]["name"] == "kirocrew-core"
@@ -70,6 +82,7 @@ def test_core_tools_list_runs_without_spawning_mcp_core(inprocess_mcp, monkeypat
         inprocess_mcp,
         "kirocrew-core",
         {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+        "list-token",
     )
     assert status == 200
     names = {tool["name"] for tool in listed["result"]["tools"]}
@@ -94,10 +107,7 @@ def test_tools_call_requires_a_session_token(inprocess_mcp):
 
 def test_learn_list_answers_in_process(inprocess_mcp, monkeypatch):
     token = "inprocess-test-token"
-    monkeypatch.setattr(
-        "kiro_crew.mcp_inprocess.verify_session_token",
-        lambda presented: "dashboard:inprocess-test" if presented == token else "",
-    )
+    _token_for(monkeypatch, {token: "dashboard:inprocess-test"})
     status, called = _post(
         inprocess_mcp,
         "kirocrew-core",
@@ -142,6 +152,99 @@ def test_session_element_points_at_the_listener(inprocess_mcp):
         [{"name": "my-github", "command": "npx", "args": ["server"], "env": []}]
     )
     assert left[0]["command"] == "npx"
+
+
+_SLOW = threading.Event()
+_RELEASE = threading.Event()
+
+
+def run_isolated_server() -> None:
+    """A one-tool server whose ``slow`` call waits until the test releases it."""
+    from kiro_crew.mcp_shared import run_mcp_stdio_loop
+
+    def _tools() -> list[dict]:
+        return [
+            {
+                "name": "echo",
+                "description": "echo",
+                "inputSchema": {"type": "object", "properties": {"who": {"type": "string"}}},
+            }
+        ]
+
+    def _call(_name: str, args: dict) -> str:
+        who = args.get("who") if isinstance(args, dict) else ""
+        if who == "slow":
+            _SLOW.set()
+            if not _RELEASE.wait(5):
+                return "slow-timed-out"
+            return "slow-result"
+        return f"fast-{who}"
+
+    run_mcp_stdio_loop("kirocrew-core", "0", _tools, _call)
+
+
+def test_a_slow_call_does_not_block_another_session(inprocess_mcp, monkeypatch):
+    _SLOW.clear()
+    _RELEASE.clear()
+    from kiro_crew import mcp_inprocess
+
+    monkeypatch.setitem(mcp_inprocess._RUNNERS, "mcp-core", run_isolated_server)
+    _token_for(monkeypatch, {"tok-slow": "dashboard:slow", "tok-fast": "dashboard:fast"})
+
+    def _call(token: str, who: str, box: list) -> None:
+        status, body = _post(
+            inprocess_mcp,
+            "kirocrew-core",
+            {
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {"name": "echo", "arguments": {"who": who}},
+            },
+            token,
+        )
+        box.append((status, body))
+
+    slow_box: list = []
+    fast_box: list = []
+    slow = threading.Thread(target=_call, args=("tok-slow", "slow", slow_box))
+    fast = threading.Thread(target=_call, args=("tok-fast", "fast", fast_box))
+    slow.start()
+    assert _SLOW.wait(5)
+    fast.start()
+    fast.join(2)
+    assert not fast.is_alive()
+    assert fast_box[0][0] == 200
+    assert fast_box[0][1]["result"]["content"][0]["text"] == "fast-fast"
+    assert slow.is_alive()
+    _RELEASE.set()
+    slow.join(5)
+    assert slow_box[0][0] == 200
+    assert slow_box[0][1]["result"]["content"][0]["text"] == "slow-result"
+
+
+def test_closing_a_session_closes_only_its_pipes(inprocess_mcp, monkeypatch):
+    _token_for(monkeypatch, {"tok-a": "dashboard:a", "tok-b": "dashboard:b"})
+    message = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "0"},
+        },
+    }
+    assert _post(inprocess_mcp, "kirocrew-core", message, "tok-a")[0] == 200
+    assert _post(inprocess_mcp, "kirocrew-cron", message, "tok-a")[0] == 200
+    assert _post(inprocess_mcp, "kirocrew-core", message, "tok-b")[0] == 200
+    assert session_pipe_count("dashboard:a") == 2
+    assert session_pipe_count("dashboard:b") == 1
+    close_session_pipes("dashboard:a")
+    assert session_pipe_count("dashboard:a") == 0
+    assert session_pipe_count("dashboard:b") == 1
+    stop_inprocess_mcp()
+    assert session_pipe_count("dashboard:b") == 0
 
 
 def test_stdio_launch_when_the_listener_is_down():

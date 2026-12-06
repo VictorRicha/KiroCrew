@@ -334,9 +334,12 @@ end: the always-on `kirocrew-cron`, `kirocrew-core`, `kirocrew-guide` and
 `kirocrew-dashboard`, `kirocrew-work`, `kirocrew-crew-log`, `kirocrew-debug`,
 `kirocrew-panel` and `kirocrew-secrets`. While the gateway is up,
 `mcp_inprocess` serves those eleven on a loopback HTTP listener inside the
-gateway process. A session is given that URL, with its session token in the
-`X-Session-Token` header, instead of a `kirocrew mcp-*` command. The tool
-names, schemas and results are the functions the stdio command already runs.
+gateway process. Each session gets its own pipe per server, keyed by the
+session the token names, and that pipe is closed when the session ends and
+when the gateway shuts down. A session is given that URL, with its session
+token in the `X-Session-Token` header, instead of a `kirocrew mcp-*` command.
+The tool names, schemas and results are the functions the stdio command
+already runs.
 The `kirocrew mcp-*` commands remain, and a session started while the listener
 is down still launches them. A server from `~/.kiro/settings/mcp.json` or the
 crew store is not in this set. The browser harness is a Chromium daemon the
