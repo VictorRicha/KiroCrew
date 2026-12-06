@@ -96,6 +96,53 @@ _stdout_fd: Optional[int] = None
 
 _stdout_fd_lock = threading.Lock()
 
+#: Per-thread stdio for a managed server running inside the gateway process.
+#: Unset on the real ``kirocrew mcp-*`` process, which keeps the globals above.
+_server_stdio = threading.local()
+
+
+def bind_server_stdio(stdin: Any, stdout_fd: int) -> None:
+    """Point this thread's MCP loop at *stdin* and *stdout_fd*.
+
+    The gateway runs each managed server on a pipe inside its own process.
+    The process-global stdout dup stays the one a real stdio server captured.
+    """
+    _server_stdio.bound = True
+    _server_stdio.stdin = stdin
+    _server_stdio.stdout_fd = stdout_fd
+    _server_stdio.framing = None
+
+
+def bound_stdin() -> Any:
+    """The stdin this thread's loop reads, or ``None`` for ``sys.stdin``."""
+    if getattr(_server_stdio, "bound", False):
+        return _server_stdio.stdin
+    return None
+
+
+def server_stdio_bound() -> bool:
+    """True when this thread is an in-process managed server, not a child process."""
+    return bool(getattr(_server_stdio, "bound", False))
+
+
+def _framing_now() -> Literal["bare", "content-length"] | None:
+    if server_stdio_bound():
+        return getattr(_server_stdio, "framing", None)
+    return _framing
+
+
+def _framing_set(value: Literal["bare", "content-length"], *, keep: bool = False) -> None:
+    """Set the framing this thread negotiated. *keep* leaves an existing choice."""
+    global _framing
+    if server_stdio_bound():
+        if keep and getattr(_server_stdio, "framing", None):
+            return
+        _server_stdio.framing = value
+        return
+    if keep and _framing:
+        return
+    _framing = value
+
 
 def snapshot_stdout_fd() -> Optional[int]:
     """Capture a private dup of the real stdout descriptor. Idempotent.
@@ -208,11 +255,29 @@ def _write_frame(msg: dict[str, Any], *, label: str) -> bool:
     runs, so that write is no evidence the client holds the frame.
     """
     body = json.dumps(msg)
-    if _framing == "content-length":
+    if _framing_now() == "content-length":
         payload = body.encode("utf-8")
         frame = f"Content-Length: {len(payload)}\r\n\r\n".encode("utf-8") + payload
     else:
         frame = (body + "\n").encode("utf-8")
+
+    # An in-process server writes its own pipe, never the process stdout and
+    # never the dup a sibling stdio server captured.
+    if server_stdio_bound():
+        fd = _server_stdio.stdout_fd
+        try:
+            _write_all(fd, frame)
+        except OSError as exc:
+            if getattr(exc, "bytes_written", 0):
+                logger.error(
+                    "Torn JSON-RPC frame for %s: wrote %d of %d bytes before %s",
+                    label,
+                    exc.bytes_written,  # type: ignore[attr-defined]
+                    len(frame),
+                    exc.__class__.__name__,
+                )
+            return False
+        return True
 
     # Preferred path: the private descriptor captured before any tool ran, so a
     # library's process-wide dup2 on fd 1 (see _stdout_fd above) cannot swallow
@@ -249,7 +314,7 @@ def _write_frame(msg: dict[str, Any], *, label: str) -> bool:
                     return False
     # This write claims nothing reached the client: ``sys.stdout`` may be the
     # suppressor's devnull, or a fd 1 a library dup2'd away from the client.
-    if _framing == "content-length":
+    if _framing_now() == "content-length":
         sys.stdout.buffer.write(frame)
         sys.stdout.buffer.flush()
     else:
@@ -271,7 +336,6 @@ def _read_message(stdin) -> dict[str, Any] | _Skipped | None:
 
     Reads bytes from stdin.buffer so Content-Length counts bytes, not characters.
     """
-    global _framing
     raw = stdin.buffer
     # Room for the cap plus a CRLF terminator; the cap counts the body only.
     line = raw.readline(MAX_CONTENT_LENGTH_BYTES + 2)
@@ -303,9 +367,9 @@ def _read_message(stdin) -> dict[str, Any] | _Skipped | None:
         if msg is None:
             _answer_unparseable(line)
             return SKIP
-        _framing = _framing or "bare"
+        _framing_set("bare", keep=True)
         return msg
-    if _framing == "bare":
+    if _framing_now() == "bare":
         return SKIP
     try:
         length = int(stripped[15:])
@@ -324,7 +388,7 @@ def _read_message(stdin) -> dict[str, Any] | _Skipped | None:
             length,
         )
         return None
-    _framing = "content-length"
+    _framing_set("content-length")
     # Consume the blank line separator
     while True:
         sep = raw.readline()

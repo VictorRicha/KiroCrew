@@ -1214,6 +1214,10 @@ async def _unpooled_control_planes(
     if self.acp_backend == ACP_BACKEND_KIRO:
         from kiro_crew.acp.session_mcp import kiro_control_plane_servers
 
+        # Same lazy import as the session_mcp line above: this branch is the
+        # kiro backend only, and the listener module is not on the KAS path.
+        from kiro_crew.mcp_inprocess import use_inprocess_elements
+
         spec_agent, lookup, projection_kwargs = self._kiro_native_spec_lookup(agent)
         projection = getattr(self, "_native_skill_projection", None)
         mount = await asyncio.to_thread(
@@ -1260,7 +1264,7 @@ async def _unpooled_control_planes(
                     "Cannot bind skill_search to this session without losing native MCP "
                     "restrictions. Check the agent's kirocrew-core server configuration."
                 )
-        return [*entries, *mount.elements]
+        return [*entries, *use_inprocess_elements(mount.elements)]
     return entries
 
 

@@ -1434,6 +1434,15 @@ async def start_dashboard(
     # exported this same socket's name before the spawn pass — the one
     # authoritative write on this path. The headless entrypoint, which binds
     # via _start_site with no reservation step, still exports post-listen.)
+    try:
+        from kiro_crew.mcp_inprocess import start_inprocess_mcp
+
+        start_inprocess_mcp()
+    except Exception:
+        logger.warning(
+            "in-process MCP did not start; managed servers stay stdio children",
+            exc_info=True,
+        )
     _kick_default_app_installs(state)
     _kick_builtin_adoption_staging(state)
     _kick_interrupted_update_sweep(state)

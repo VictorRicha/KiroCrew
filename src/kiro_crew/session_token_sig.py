@@ -456,6 +456,11 @@ def verify_session_token(token: str) -> str:
     return body
 
 
+#: The header a loopback caller presents. One name for the publisher and the
+#: in-process MCP listener.
+SESSION_TOKEN_HEADER = "X-Session-Token"
+
+
 def session_token_header(token: str = "") -> dict[str, str]:
     """The ``X-Session-Token`` header for *token*, else this process's own, or ``{}``.
 
@@ -480,7 +485,7 @@ def session_token_header(token: str = "") -> dict[str, str]:
     from kiro_crew.mcp_gateway.claim import STUB_SESSION_TOKEN_ENV
 
     resolved = token or os.environ.get(STUB_SESSION_TOKEN_ENV, "")
-    return {"X-Session-Token": resolved} if resolved else {}
+    return {SESSION_TOKEN_HEADER: resolved} if resolved else {}
 
 
 def session_key_from_env_token() -> str:

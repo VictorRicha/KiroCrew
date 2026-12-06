@@ -1268,6 +1268,11 @@ async def run(self: GatewayOrchestrator) -> None:
             "pid": os.getpid(),
             "home": str(data_home()),
         }
+        from kiro_crew.mcp_inprocess import listening_url
+
+        inprocess_mcp = listening_url()
+        if inprocess_mcp:
+            ready_payload["inprocess_mcp"] = inprocess_mcp
         print(f"KIROCREW_READY:{json.dumps(ready_payload)}", flush=True)
 
     self._session_environments_ready = True

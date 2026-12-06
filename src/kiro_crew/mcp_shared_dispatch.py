@@ -72,6 +72,7 @@ from kiro_crew.mcp_shared_wire import (
     _NoFrame,
     _Skipped,
     _start_stdin_pump,
+    bound_stdin,
     notify,
     respond,
 )
@@ -1377,16 +1378,17 @@ def _run_stdio_dispatch_loop(
         _client_wants_inflight = reports_inflight and _declares_inflight_capability(
             _early.init_params
         )
+    _stdin = bound_stdin() or sys.stdin
     _frames = _early.pump if _early is not None else None
     if _frames is None and not platform_compat.IS_POSIX:
-        _frames = _start_stdin_pump(sys.stdin)
+        _frames = _start_stdin_pump(_stdin)
 
     def _next_frame(timeout: float | None) -> dict[str, Any] | _Skipped | _NoFrame | None:
         """The next frame: one carried over from before the loop started, else the
         next from stdin within *timeout* seconds (:func:`_frame_within`)."""
         if _carried:
             return _carried.popleft()
-        return _frame_within(sys.stdin, _frames, timeout, _wake)
+        return _frame_within(_stdin, _frames, timeout, _wake)
 
     # Made here, right before the ``try`` that closes it, so no exit path
     # leaks the two descriptors. The worker and step hooks above read it late.
