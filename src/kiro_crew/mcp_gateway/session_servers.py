@@ -68,6 +68,7 @@ from kiro_crew.mcp_gateway.hashing import STUB_FLAGS_FLAG, encode_target_args, e
 from kiro_crew.mcp_gateway.mate_overlays import MATE_WORKER_AGENT, worker_overlay_spec
 from kiro_crew.mcp_gateway.rewriter import _WRAPPER_MARKER, _WRAPPER_MARKER_LEGACY
 from kiro_crew.mcp_gateway.rewriter_spec import is_unpoolable
+from kiro_crew.session_token_sig import SESSION_TOKEN_HEADER
 from kiro_crew.start_priority import START_PRIORITY_ENV, StartPriority
 
 logger = logging.getLogger(__name__)
@@ -126,7 +127,17 @@ def attach_stub_session_token(
         raw_env = shaped.get("env")
         env = [e for e in raw_env if isinstance(e, dict)] if isinstance(raw_env, list) else []
         env = [e for e in env if e.get("name") not in (STUB_SESSION_TOKEN_ENV, PER_CHAT_ENV)]
-        if token:
+        if token and shaped.get("url") and not shaped.get("command"):
+            raw_headers = shaped.get("headers")
+            headers = (
+                [h for h in raw_headers if isinstance(h, dict)]
+                if isinstance(raw_headers, list)
+                else []
+            )
+            headers = [h for h in headers if h.get("name") != SESSION_TOKEN_HEADER]
+            headers.append({"name": SESSION_TOKEN_HEADER, "value": token})
+            shaped["headers"] = headers
+        elif token:
             env.append({"name": STUB_SESSION_TOKEN_ENV, "value": token})
         # Every element, Kiro Crew's own reserved names included: a name proves
         # nothing (a declaration may carry one with a foreign launch), so the

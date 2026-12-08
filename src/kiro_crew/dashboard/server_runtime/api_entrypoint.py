@@ -455,6 +455,15 @@ async def start_api_server(
     # Export the actually-bound port for child processes (parity with
     # start_dashboard — headless gateways spawn the same MCP stdio children).
     _export_bound_port(runner, port)
+    try:
+        from kiro_crew.mcp_inprocess import start_inprocess_mcp
+
+        start_inprocess_mcp()
+    except Exception:
+        logger.warning(
+            "in-process MCP did not start; managed servers stay stdio children",
+            exc_info=True,
+        )
     # Same resolve-once rule as start_dashboard: `--port auto` leaves the
     # requested port at 0, and both the unix socket's name and the second family
     # must carry the port the sidecar will name.

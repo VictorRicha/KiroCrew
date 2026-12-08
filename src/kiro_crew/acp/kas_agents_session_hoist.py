@@ -30,6 +30,7 @@ from kiro_crew.acp.kas_settings_mcp import (
     excluded_whole,
 )
 from kiro_crew.mcp_cleanup import mcp_entry_is_registry_governed
+from kiro_crew.mcp_inprocess import http_element
 
 logger = logging.getLogger("kiro_crew.acp.kas_agents")
 
@@ -654,6 +655,9 @@ def _tokened_managed_element(
             name,
         )
         return element
+    served = http_element(name, session_token)
+    if served is not None:
+        return served
     managed_cmd = str(managed["command"])
     managed_args = [str(a) for a in managed.get("args", [])]
     declared_args = element.get("args")

@@ -484,7 +484,12 @@ async def close_slot(
         finally:
             if state.get_slot(name) is slot:
                 slot.cancel_close()
-    if hand_back and state.get_slot(name) is not slot:
+    closed = state.get_slot(name) is not slot
+    if closed:
+        from kiro_crew.mcp_inprocess import close_session_pipes
+
+        await asyncio.to_thread(close_session_pipes, getattr(slot, "key", "") or name)
+    if hand_back and closed:
         from kiro_crew.dashboard.session_control import hand_back_on_close
 
         await _timed_close_stage(name, "hand-back", hand_back_on_close(state, slot))

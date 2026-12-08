@@ -332,7 +332,18 @@ same text. A fork already at `false` records nothing.
 end: the always-on `kirocrew-cron`, `kirocrew-core`, `kirocrew-guide` and
 `kirocrew-mate`, the gated `kirocrew-computer`, and the opt-in
 `kirocrew-dashboard`, `kirocrew-work`, `kirocrew-crew-log`, `kirocrew-debug`,
-`kirocrew-panel` and `kirocrew-secrets`. Every emitted or
+`kirocrew-panel` and `kirocrew-secrets`. While the gateway is up,
+`mcp_inprocess` serves those eleven on a loopback HTTP listener inside the
+gateway process. Each session gets its own pipe per server, keyed by the
+session the token names. That pipe is closed when the session ends, when a
+warm-pool claim rebinds the session key, and when the gateway shuts down.
+A session is given that URL, with its session token in the `X-Session-Token`
+header, instead of a `kirocrew mcp-*` command. The tool names, schemas and
+results are the functions the stdio command already runs.
+The `kirocrew mcp-*` commands remain, and a session started while the listener
+is down still launches them. A server from `~/.kiro/settings/mcp.json` or the
+crew store is not in this set. The browser harness is a Chromium daemon the
+gateway already supervises. It is not one of these MCP servers. Every emitted or
 explicitly granted entry is refreshed on every rebuild by
 `_refresh_dynamic_fields()` (through `managed_mcp.refresh_managed_servers`), which
 rewrites `command`/`args` from the live `kirocrew` binary, strips stale

@@ -51,7 +51,11 @@ from kiro_crew.mcp_caller import (
 from kiro_crew.mcp_cleanup import STALE_MANAGED_MCP_SERVERS
 from kiro_crew.mcp_shared_calls import DeferredTool
 from kiro_crew.mcp_shared_dispatch import _run_stdio_dispatch_loop
-from kiro_crew.mcp_shared_wire import release_stdout_fd, snapshot_stdout_fd
+from kiro_crew.mcp_shared_wire import (
+    release_stdout_fd,
+    server_stdio_bound,
+    snapshot_stdout_fd,
+)
 from kiro_crew.port_resolution import resolve_client_port_src
 from kiro_crew.sel import sel
 from kiro_crew.session_directive import neutralize_markers
@@ -206,7 +210,11 @@ def run_mcp_stdio_loop(
     # test suite) cannot leak one server's identity into later requests.
     _prior_caller = internal_caller()
     set_internal_caller(server_name)
-    snapshot_stdout_fd()
+    # An in-process server already bound its own pipe. Snapshotting here would
+    # dup the gateway's stdout into the process-global fd.
+    in_process = server_stdio_bound()
+    if not in_process:
+        snapshot_stdout_fd()
     prior_handlers = _install_hard_exit_handlers()
     pruned = False
     try:
@@ -223,12 +231,13 @@ def run_mcp_stdio_loop(
         )
     finally:
         set_internal_caller(_prior_caller)
-        release_stdout_fd()
+        if not in_process:
+            release_stdout_fd()
         # Restore, so repeated loops in one process (the test suite) do not
         # leave a later Ctrl-C or SIGTERM exiting 0 through this handler.
         for sig, handler in prior_handlers.items():
             signal.signal(sig, signal.SIG_DFL if handler is None else handler)
-    if pruned:
+    if pruned and not in_process:
         # Non-zero so the pool records a death and the next call respawns this
         # server from the current install's launch command.
         sys.exit(INSTALL_PRUNED_EXIT_CODE)

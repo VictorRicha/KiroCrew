@@ -56,6 +56,9 @@ if TYPE_CHECKING:
 
 async def _shutdown(self: GatewayOrchestrator) -> None:
     """Graceful cleanup of all services."""
+    from kiro_crew.mcp_inprocess import stop_inprocess_mcp
+
+    await asyncio.to_thread(stop_inprocess_mcp)
     # ``_shutdown_and_exit`` runs this whole method under
     # ``wait_for(..., GRACEFUL_SHUTDOWN_SECS)``, so this is that bound's deadline.
     graceful_deadline = asyncio.get_running_loop().time() + GRACEFUL_SHUTDOWN_SECS
