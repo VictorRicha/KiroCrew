@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import subprocess
 import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import pytest
@@ -252,3 +254,99 @@ def test_stdio_launch_when_the_listener_is_down():
     assert http_element("kirocrew-core", "session-token") is None
     elements = [{"name": "kirocrew-core", "command": "/opt/kc", "args": ["mcp-core"]}]
     assert use_inprocess_elements(elements) == elements
+
+
+def test_a_non_numeric_content_length_is_rejected(inprocess_mcp):
+    parsed = urllib.parse.urlparse(inprocess_mcp)
+    conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
+    conn.request(
+        "POST",
+        "/kirocrew-core",
+        body=b"{}",
+        headers={"Content-Type": "application/json", "Content-Length": "nope"},
+    )
+    response = conn.getresponse()
+    try:
+        assert response.status == 400
+    finally:
+        response.read()
+        conn.close()
+
+
+def test_a_timed_out_call_is_not_the_next_answer(inprocess_mcp, monkeypatch):
+    _SLOW.clear()
+    _RELEASE.clear()
+    from kiro_crew import mcp_inprocess
+
+    monkeypatch.setitem(mcp_inprocess._RUNNERS, "mcp-core", run_isolated_server)
+    monkeypatch.setattr(mcp_inprocess, "_CALL_TIMEOUT_SECS", 1.0)
+    _token_for(monkeypatch, {"tok": "dashboard:one"})
+    call = {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": {"name": "echo", "arguments": {"who": "slow"}},
+    }
+    status, body = _post(inprocess_mcp, "kirocrew-core", call, "tok")
+    assert status == 504
+    assert body["error"]["code"] == -32000
+    monkeypatch.setattr(mcp_inprocess, "_CALL_TIMEOUT_SECS", 30.0)
+    _RELEASE.set()
+    call["params"]["arguments"]["who"] = "fast"
+    status, body = _post(inprocess_mcp, "kirocrew-core", call, "tok")
+    assert status == 200
+    assert body["result"]["content"][0]["text"] == "fast-fast"
+    assert session_pipe_count("dashboard:one") == 1
+
+
+def test_rebinding_a_session_closes_only_the_old_pipes(inprocess_mcp, monkeypatch):
+    _token_for(monkeypatch, {"tok-old": "dashboard:old", "tok-other": "dashboard:other"})
+    message = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "0"},
+        },
+    }
+    assert _post(inprocess_mcp, "kirocrew-core", message, "tok-old")[0] == 200
+    assert _post(inprocess_mcp, "kirocrew-core", message, "tok-other")[0] == 200
+    from kiro_crew.acp.session_handle_lifecycle import bind_session_key
+
+    class _Handle:
+        _session_key = ""
+        _runtime = object()
+
+    handle = _Handle()
+    bind_session_key(handle, "dashboard:old")  # type: ignore[arg-type]
+    assert session_pipe_count("dashboard:old") == 1
+    assert handle._session_key == "dashboard:old"
+    bind_session_key(handle, "dashboard:new")  # type: ignore[arg-type]
+    assert session_pipe_count("dashboard:old") == 0
+    assert session_pipe_count("dashboard:other") == 1
+    assert handle._session_key == "dashboard:new"
+
+
+def test_a_client_caller_block_is_replaced():
+    from kiro_crew.mcp_caller import CALLER_META_KEY
+    from kiro_crew.mcp_inprocess import _with_caller
+
+    stamped = _with_caller(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "learn_list",
+                "arguments": {},
+                "_meta": {CALLER_META_KEY: {"sessionKey": "forged"}},
+            },
+        },
+        "tok",
+        "dashboard:real",
+    )
+    caller = stamped["params"]["_meta"][CALLER_META_KEY]
+    assert caller["sessionKey"] == "dashboard:real"
+    assert "forged" not in json.dumps(stamped)

@@ -59,8 +59,8 @@ def listening_url() -> str:
 def use_inprocess_elements(elements: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Replace managed stdio elements with this listener's URL.
 
-    Returned unchanged when the listener is not up, so a session keeps today's
-    child process. The session token is stamped later, onto the header.
+    Returned unchanged when the listener is not up, so a session keeps the
+    stdio child. The session token is stamped later, onto the header.
     """
     base = _base
     if not base:
@@ -183,7 +183,7 @@ def _drop_pipe(pipe: "_ManagedPipe") -> None:
         keys = [key for key, held in _pipes.items() if held is pipe]
         for key in keys:
             _pipes.pop(key, None)
-    pipe.close(join=0.0)
+    pipe.close()
 
 
 class _ManagedPipe:
@@ -199,8 +199,12 @@ class _ManagedPipe:
         self._call_lock = threading.Lock()
         to_read, to_write = os.pipe()
         from_read, from_write = os.pipe()
+        wake_read, wake_write = os.pipe()
+        os.set_blocking(wake_write, False)
         self._to_fd = to_write
         self._from_fd = from_read
+        self._wake_r = wake_read
+        self._wake_w = wake_write
         stdin = io.TextIOWrapper(os.fdopen(to_read, "rb"), encoding="utf-8")
         self._thread = threading.Thread(
             target=self._run,
@@ -228,19 +232,44 @@ class _ManagedPipe:
             except OSError:
                 pass
 
-    def close(self, *, join: float = 2.0) -> None:
+    def close(self, *, join: float = 0.0) -> None:
+        """Mark the pipe dead and close its fds once ``call`` is out of ``select``."""
         with self._close_lock:
             if self._closed:
                 return
             self._closed = True
             self.dead = True
-            for fd in (self._to_fd, self._from_fd):
+            self._poke()
+        if self._call_lock.acquire(blocking=False):
+            try:
+                self._release_fds()
+            finally:
+                self._call_lock.release()
+        if join and self._thread.is_alive():
+            self._thread.join(timeout=join)
+
+    def _poke(self) -> None:
+        """Wake ``call`` blocked in ``select``. Caller holds ``_close_lock``."""
+        fd = self._wake_w
+        if fd < 0:
+            return
+        try:
+            os.write(fd, b"\n")
+        except OSError:
+            pass
+
+    def _release_fds(self) -> None:
+        """Close this pipe's fds. Caller holds ``_call_lock``."""
+        with self._close_lock:
+            for attr in ("_to_fd", "_from_fd", "_wake_r", "_wake_w"):
+                fd = getattr(self, attr)
+                if fd < 0:
+                    continue
+                setattr(self, attr, -1)
                 try:
                     os.close(fd)
                 except OSError:
                     pass
-        if join and self._thread.is_alive():
-            self._thread.join(timeout=join)
 
     def call(self, message: dict[str, Any], timeout: float) -> dict[str, Any] | None:
         """Send one JSON-RPC message and return the response with the same id.
@@ -251,6 +280,7 @@ class _ManagedPipe:
         """
         with self._call_lock:
             if self.dead:
+                self._release_fds()
                 raise TimeoutError(self.server_name)
             if message.get("method") == "initialize" and self._init_result is not None:
                 return {
@@ -264,12 +294,14 @@ class _ManagedPipe:
             deadline = time.monotonic() + timeout
             while True:
                 remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                if self.dead or remaining <= 0:
                     self.dead = True
+                    self._release_fds()
                     raise TimeoutError(self.server_name)
                 line = self._read_line(remaining)
-                if line is None:
+                if line is None or self.dead:
                     self.dead = True
+                    self._release_fds()
                     raise TimeoutError(self.server_name)
                 parsed = json.loads(line)
                 if not isinstance(parsed, dict):
@@ -292,11 +324,14 @@ class _ManagedPipe:
         deadline = time.monotonic() + timeout
         while b"\n" not in self._buf:
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            if remaining <= 0 or self._from_fd < 0:
                 return None
-            ready, _, _ = select.select([self._from_fd], [], [], remaining)
-            if not ready:
+            ready, _, _ = select.select([self._from_fd, self._wake_r], [], [], remaining)
+            if not ready or self.dead:
                 return None
+            if self._from_fd not in ready:
+                self._drain_wake()
+                continue
             chunk = os.read(self._from_fd, _READ_CHUNK)
             if not chunk:
                 self.dead = True
@@ -304,6 +339,15 @@ class _ManagedPipe:
             self._buf += chunk
         line, self._buf = self._buf.split(b"\n", 1)
         return line
+
+    def _drain_wake(self) -> None:
+        fd = self._wake_r
+        if fd < 0:
+            return
+        try:
+            os.read(fd, _READ_CHUNK)
+        except OSError:
+            pass
 
 
 def _strip_client_identity(message: dict[str, Any]) -> dict[str, Any]:
@@ -361,7 +405,11 @@ class _Handler(BaseHTTPRequestHandler):
         if not _subcommand(name):
             self.send_error(404, "unknown server")
             return
-        length = int(self.headers.get("Content-Length", "0") or "0")
+        try:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            self.send_error(400, "bad length")
+            return
         if length < 0 or length > _MAX_HTTP_BODY:
             self.send_error(413, "body too large")
             return

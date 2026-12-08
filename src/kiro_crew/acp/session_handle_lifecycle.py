@@ -238,6 +238,9 @@ def bind_session_key(self: AcpSessionHandle, session_key: str) -> None:
     # (see ``AcpClient.rekey``). A first claim, from no key, keeps it.
     if self._session_key and self._session_key != session_key:
         aws_state.forget_host(self._runtime)
+        from kiro_crew.mcp_inprocess import close_session_pipes
+
+        close_session_pipes(self._session_key)
     self._session_key = session_key
 
 
